@@ -6,6 +6,10 @@ plugins {
 android {
     namespace = "com.local.stzb.battleengine"
     compileSdk = 35
+    // Pin the same Build Tools as :app. Without this the Android Gradle Plugin defaults to
+    // 35.0.0, which is not installed, and the build fails with
+    // "Failed to find Build Tools revision 35.0.0".
+    buildToolsVersion = "35.0.1"
 
     defaultConfig {
         minSdk = 33

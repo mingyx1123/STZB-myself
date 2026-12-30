@@ -34,6 +34,18 @@ data class BattlefieldTeamContext(
     val stateText: String = "",
     val destinationText: String = "",
     val arrivalAt: Long? = null,
+    /** Cells per hour. From realMarch when present, otherwise derived from the route. */
+    val speedCellsPerHour: Int = 0,
+    /** Seconds per cell as reported by the game; 0 when the packet did not carry it. */
+    val unitTimeCost: Int = 0,
+    /** Game army state: 1=行军, 2=驻守, 5=驻扎, 25=调动, 0=removed. */
+    val stateCode: Int = 0,
+    /** Seconds this army has been stationed where it is; 0 while marching. */
+    val resideSeconds: Long = 0,
+    /** Coordinates the army holds or is heading to, used for viewport and 3x3 filtering. */
+    val positionXy: String = "",
+    val toWid: Int = 0,
+    val currentWid: Int = 0,
 )
 
 data class BattlefieldTeamPresentation(

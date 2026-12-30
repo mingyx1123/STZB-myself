@@ -89,6 +89,7 @@ class CaptureConsoleViewModelTest {
         var clears = 0
         override fun observe(): Flow<CaptureRuntime> = runtime
         override suspend fun installedApps(): List<InstalledApp> = emptyList()
+        override suspend fun resolveTargetPackage(): String? = null
         override suspend fun start(targetPackage: String) { starts += targetPackage }
         override suspend fun stop() { stops++ }
         override suspend fun clear() { clears++ }

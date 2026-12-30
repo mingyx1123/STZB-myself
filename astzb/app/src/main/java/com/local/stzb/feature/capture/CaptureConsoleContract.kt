@@ -30,6 +30,14 @@ data class CaptureExport(val name: String, val mimeType: String, val bytes: Byte
 interface CaptureConsoleController {
     fun observe(): Flow<CaptureRuntime>
     suspend fun installedApps(): List<InstalledApp>
+
+    /**
+     * The game package to capture, resolved without a settings screen.
+     *
+     * Official build is com.netease.stzb.netease; channel builds (huawei, etc.) share the
+     * com.netease.stzb prefix. One candidate wins outright, several prefer the official one.
+     */
+    suspend fun resolveTargetPackage(): String?
     suspend fun start(targetPackage: String)
     suspend fun stop()
     suspend fun clear()

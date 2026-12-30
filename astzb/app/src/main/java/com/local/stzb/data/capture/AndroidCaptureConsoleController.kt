@@ -13,9 +13,11 @@ import com.example.myapplication.LocalStzbPacketStore
 import com.example.myapplication.LocalStzbRepository
 import com.example.myapplication.PacketCaptureStore
 import com.example.myapplication.PacketLogStore
+import com.local.stzb.diagnostics.CrashReporter
 import com.local.stzb.feature.capture.*
 import hev.sockstun.Preferences
 import hev.sockstun.TProxyService
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
@@ -23,6 +25,7 @@ import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -69,15 +72,39 @@ class AndroidCaptureConsoleController(private val context: Context) : CaptureCon
         }
     }.conflate()
 
-    override suspend fun installedApps(): List<InstalledApp> = context.packageManager
-        .getInstalledApplications(android.content.pm.PackageManager.ApplicationInfoFlags.of(0))
-        .map { InstalledApp(it.loadLabel(context.packageManager).toString().ifBlank { it.packageName }, it.packageName) }
-        .filter { it.packageName.isNotBlank() && it.packageName != context.packageName }
-        .distinctBy(InstalledApp::packageName)
-        .sortedWith(compareBy<InstalledApp> { it.label.lowercase() }.thenBy(InstalledApp::packageName))
+    override suspend fun resolveTargetPackage(): String? {
+        val apps = installedApps()
+        val candidates = apps.filter { it.packageName.startsWith(OFFICIAL_PREFIX, ignoreCase = true) }
+        if (candidates.size == 1) return candidates.first().packageName
+        candidates.firstOrNull { it.packageName.equals(OFFICIAL_PACKAGE, ignoreCase = true) }
+            ?.let { return it.packageName }
+        candidates.firstOrNull { it.packageName.endsWith(".netease", ignoreCase = true) }
+            ?.let { return it.packageName }
+        if (candidates.isNotEmpty()) return candidates.first().packageName
+        // Unknown repackaging: fall back to anything that mentions stzb rather than failing outright.
+        return apps.firstOrNull { it.packageName.contains("stzb", ignoreCase = true) }?.packageName
+    }
+
+    // PackageManager returns every installed app and loadLabel() resolves resources for each one.
+    // That used to run on the caller's dispatcher - the UI scope - so tapping 抓包 froze the main
+    // thread for as long as the scan took: the button never got to paint "启动中…", and by the time
+    // the frame came the service was already up, which looked like "loading and success together".
+    override suspend fun installedApps(): List<InstalledApp> = withContext(Dispatchers.IO) {
+        context.packageManager
+            .getInstalledApplications(android.content.pm.PackageManager.ApplicationInfoFlags.of(0))
+            .map {
+                InstalledApp(it.loadLabel(context.packageManager).toString().ifBlank { it.packageName },
+                             it.packageName)
+            }
+            .filter { it.packageName.isNotBlank() && it.packageName != context.packageName }
+            .distinctBy(InstalledApp::packageName)
+            .sortedWith(compareBy<InstalledApp> { it.label.lowercase() }
+                .thenBy(InstalledApp::packageName))
+    }
 
     override suspend fun start(targetPackage: String) {
         require(targetPackage.isNotBlank()) { "请先选择目标 App" }
+        CrashReporter.mark(context, "capture.start target=$targetPackage native=${TProxyService.isNativeReady()}")
         check(TProxyService.isNativeReady()) { "抓包 native 组件不可用" }
         context.packageManager.getApplicationInfo(targetPackage, android.content.pm.PackageManager.ApplicationInfoFlags.of(0))
         sessionStarted = true
@@ -117,6 +144,14 @@ class AndroidCaptureConsoleController(private val context: Context) : CaptureCon
         sessionStopped = !preferences.enable && !LocalSocksCaptureServer.isRunning()
         sessionNetworkRestored = sessionStopped && hasInternetNetwork()
         PacketLogStore.add("已请求停止抓取服务")
+        // Hand the captured battles to the server before the session ends: that is what keeps the
+        // shared lineup snapshot current. Failures leave the packets queued for the 5-minute ticker.
+        runCatching { com.local.stzb.sync.BattleUploader.uploadAccounts(context) }
+        val result = runCatching { com.local.stzb.sync.BattleUploader.uploadPending(context) }.getOrNull()
+        if (result != null) PacketLogStore.add("战报上传：" + result.summary())
+        // A capture session is exactly when the interesting packet mix exists, and the phone is also
+        // exactly where we cannot look. Ship the digest before the memory state goes cold.
+        uploadDigest("capture-stop")
     }
 
     override suspend fun clear() {
@@ -133,7 +168,41 @@ class AndroidCaptureConsoleController(private val context: Context) : CaptureCon
             CaptureExportKind.DIAGNOSTICS -> LocalMigrationDiagnostics.export(context)
             CaptureExportKind.EVIDENCE -> writeEvidenceExport()
         }
+        if (kind == CaptureExportKind.DIAGNOSTICS) {
+            // Exporting diagnostics is the user's way of saying "something is wrong, look at this",
+            // so push it instead of leaving it in a share sheet we cannot see.
+            uploadDigest("diagnostics-export", file)
+        }
         return captureExport(kind, file)
+    }
+
+    /** Best effort: never let a failed upload break the button the user pressed. */
+    private fun uploadDigest(kind: String, file: File? = null) {
+        Thread({
+            var message = "诊断上传：未知结果"
+            runCatching {
+                val source = file ?: LocalMigrationDiagnostics.export(context)
+                val text = source.readText()
+                val ok = CrashReporter.uploadText(context, kind, text)
+                message = if (ok) {
+                    "诊断已上传：$kind（${text.length} 字节）"
+                } else {
+                    "诊断上传失败：没有设备令牌或网络不通"
+                }
+                PacketLogStore.add(message)
+            }.onFailure {
+                message = "诊断上传异常：${it.message}"
+                PacketLogStore.add(message)
+            }
+            // The button used to write its result into a card further up the page, so tapping it at
+            // the bottom of the screen looked like nothing happened. Say it where the finger is.
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                runCatching {
+                    android.widget.Toast.makeText(context.applicationContext, message,
+                        android.widget.Toast.LENGTH_LONG).show()
+                }
+            }
+        }, "diag-upload").start()
     }
 
     private fun currentEvidence(): CaptureEvidence {
@@ -172,6 +241,13 @@ class AndroidCaptureConsoleController(private val context: Context) : CaptureCon
         val capabilities = manager.getNetworkCapabilities(network) ?: return false
         return capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
             capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+    }
+
+    private companion object {
+        const val OFFICIAL_PACKAGE = "com.netease.stzb.netease"
+
+        /** Channel builds are com.netease.stzb.<channel>; the official one lives here too. */
+        const val OFFICIAL_PREFIX = "com.netease.stzb"
     }
 
     private fun writeEvidenceExport(): File {

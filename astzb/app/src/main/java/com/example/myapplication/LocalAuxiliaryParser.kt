@@ -48,9 +48,27 @@ object LocalAuxiliaryParser {
             }
         }
         if (packet.msgId == "21") {
-            parsePlayerSelfRow(packet)?.let {
-                LocalStzbRepository.savePlayerSelf(it)
-                PacketLogStore.add("21 当前角色专表入库：${it.name.ifBlank { "未知角色" }}")
+            // msg 21 is the clicked-cell detail, e.g. ["广平要塞","茶颜丨无形","炸天丨满江红",…]:
+            // [0] landmark/facility name, [1] owning player, [2] that player's alliance. It says
+            // nothing about *us* (that is the role-login packet's job), and the owner of a cell we
+            // happened to tap is not an account of this device — so it is stored as a tile record
+            // and never reported as an account.
+            val detail = parseTileDetailRow(packet)
+            if (detail != null) {
+                val owner = detail.ownerName.trim()
+                // Bound to the tile that was just opened: the panel shows name / owner / durability for the
+                // cell the user is looking at, which is what "这里的资料" means for a watchtower or a fort.
+                com.local.stzb.diagnostics.OverlayFocus.rememberTileDetail(
+                    name = detail.tileName,
+                    owner = detail.ownerName,
+                    union = detail.unionName,
+                    durability = detail.durability,
+                    durabilityMax = detail.durabilityMax,
+                )
+                PacketLogStore.add(
+                    "21 地块详情：${detail.tileName.ifBlank { "未知地块" }}" +
+                        if (owner.isEmpty()) "（无归属玩家）" else " 归属=$owner"
+                )
             }
         }
         if (packet.msgId == "6243") {
@@ -65,6 +83,36 @@ object LocalAuxiliaryParser {
             if (rows.isNotEmpty()) {
                 LocalStzbRepository.saveDbSync(rows)
                 PacketLogStore.add("90005 db_sync 专表入库：${rows.size} 条")
+            }
+            // Tb_user_* tables are our own user rows; their ids are the only proof we have of "me".
+            val ownBefore = com.local.stzb.sync.SelfAccount.name
+            parseOwnUserIds(packet).forEach { com.local.stzb.sync.SelfAccount.noteOwnId(it) }
+            // `Tb_user_city` carries our main city's wid: the one own cell the panel can jump to without a tap.
+            parseMainCityWid(packet)?.let { com.local.stzb.sync.SelfAccount.noteMainCityWid(it) }
+            val ownIds = parseOwnUserIds(packet).distinct()
+            if (ownIds.isNotEmpty() && ownBefore.isBlank()) {
+                PacketLogStore.add("90005 识别到自身用户ID：${ownIds.joinToString(",")}（等世界场景解析名字）")
+            }
+        }
+        if (packet.msgId == "4155") {
+            parseFort(packet)?.let { fort ->
+                com.local.stzb.sync.WorldForts.put(fort)
+                PacketLogStore.add(
+                    "4155 要塞：${fort.name.ifBlank { "wid=${fort.wid}" }} " +
+                        "耐久=${fort.durability}/${fort.durabilityMax} 驻军=${fort.garrison.size} 支 / " +
+                        "${fort.garrison.sumOf { it.heroes.size }} 将"
+                )
+            }
+        }
+        if (packet.msgId == "5042") {
+            // The tile's own army roster (`RequestArmyAssistData`): the reply is attributed to the last
+            // `5042 [wid]` the client sent, because the protocol has no request id.
+            val wid = com.local.stzb.diagnostics.TileQuery.recentWid()
+            if (wid == null) {
+                PacketLogStore.add("5042 地块部队：没有匹配的上行查询，已丢弃")
+            } else {
+                val count = LocalBattleMonitorParser.applyGarrison(packet, wid)
+                PacketLogStore.add("5042 地块部队：wid=$wid 部队=$count 支")
             }
         }
         if (packet.msgId == "301") {
@@ -89,7 +137,7 @@ object LocalAuxiliaryParser {
             "700" -> parseRanks(packet)
             "780" -> parseAnnouncements(packet)
             "671" -> parseHeroUnlock(packet)
-            "21" -> parsePlayerSelf(packet)
+            "21" -> parseTileDetail(packet)
             "6243" -> parseZonePlayers(packet)
             "90005" -> parseDbSync(packet)
             "10", "92" -> parseFullBattleRaw(packet)
@@ -511,36 +559,146 @@ object LocalAuxiliaryParser {
         }
     }
 
-    private fun parsePlayerSelf(packet: LocalStzbPacket): List<LocalRecord> {
-        val arr = jsonArray(packet.decodedText) ?: return emptyList()
-        val name = arr.optString(0, "")
+    /** msg 21 body: [地块/建筑名, 归属玩家, 归属同盟, …]. The uplink form is just [row, col]. */
+    private fun parseTileDetail(packet: LocalStzbPacket): List<LocalRecord> {
+        val detail = parseTileDetailRow(packet) ?: return emptyList()
         return listOf(
             LocalRecord(
-                type = "player_self",
-                key = "self",
-                title = name.ifBlank { "当前角色" },
-                subtitle = "兵力=${arr.optInt(5, 0)}/${arr.optInt(4, 0)} 资源=${arr.optInt(6, 0)}/${arr.optInt(7, 0)}",
-                rawJson = arr.toString(),
+                type = "tile_detail",
+                key = "tile:${detail.tileName}:${detail.ownerName}",
+                title = detail.tileName.ifBlank { "地块详情" },
+                subtitle = buildString {
+                    append("归属=")
+                    append(detail.ownerName.ifBlank { "无" })
+                    if (detail.unionName.isNotBlank()) append("（${detail.unionName}）")
+                    append(" 耐久=")
+                    append(detail.durability)
+                    append("/")
+                    append(detail.durabilityMax)
+                },
+                rawJson = detail.raw,
                 sourceMsgId = packet.msgId,
             )
         )
     }
 
-    private fun parsePlayerSelfRow(packet: LocalStzbPacket): LocalPlayerSelf? {
+    internal fun parseTileDetailRow(packet: LocalStzbPacket): LocalTileDetail? {
         val arr = jsonArray(packet.decodedText) ?: return null
-        if (arr.length() < 10) return null
-        return LocalPlayerSelf(
-            name = arr.optString(0, ""),
-            force = arr.optInt(4, 0),
-            forceCurrent = arr.optInt(5, 0),
-            food = arr.optInt(6, 0),
-            wood = arr.optInt(7, 0),
-            speed = arr.optInt(10, 0),
-            marchMax = arr.optInt(11, 0),
-            rawJson = arr.toString(),
-            sourceMsgId = packet.msgId,
+        // The uplink request shares this id but is a two-number array; require the response shape.
+        if (arr.length() < 10 || arr.opt(0) !is String || arr.opt(1) !is String) return null
+        return LocalTileDetail(
+            tileName = arr.optString(0, ""),
+            ownerName = arr.optString(1, ""),
+            unionName = arr.optString(2, ""),
+            durability = arr.optInt(4, 0),
+            durabilityMax = arr.optInt(5, 0),
+            raw = arr.toString(),
         )
     }
+
+    /**
+     * The only account a clicked cell may contribute: the player who owns it.
+     *
+     * Kept out of the device-reporting path on purpose — the owner of a cell the user tapped is not an
+     * account of this device. Kept here because the 记录 tab still shows it.
+     */
+    internal fun tileOwner(detail: LocalTileDetail): String = detail.ownerName.trim()
+
+    /**
+     * Ids from `Tb_user_*` rows (90005): these tables are the signed-in user's own records, so every id
+     * in them belongs to us. Most carry the world player id, `Tb_user_city` carries the main-city wid;
+     * both are usable as answers to "which entry in the scene is me".
+     */
+    internal fun parseOwnUserIds(packet: LocalStzbPacket): List<Long> {
+        val arr = jsonArray(packet.decodedText) ?: return emptyList()
+        val ids = mutableListOf<Long>()
+        for (index in 0 until arr.length()) {
+            val row = arr.optJSONArray(index) ?: continue
+            val table = row.optString(1, "")
+            if (!table.startsWith("Tb_user")) continue
+            val data = row.optJSONArray(2) ?: continue
+            for (slot in 1..2) {
+                val value = data.opt(slot)
+                if (value is Number) {
+                    val id = value.toLong()
+                    if (id > 0L) ids += id
+                }
+            }
+        }
+        return ids
+    }
+
+    /**
+     * Our main city cell from a `Tb_user_city` row: `[0, 7921118, 3, 30156]` -> 7921118 (792,1118).
+     *
+     * That is the only one of our own cells we can name without a tap: the client never requests its own
+     * tiles, so no `21` arrives for them.
+     */
+    internal fun parseMainCityWid(packet: LocalStzbPacket): Int? {
+        val arr = jsonArray(packet.decodedText) ?: return null
+        for (index in 0 until arr.length()) {
+            val row = arr.optJSONArray(index) ?: continue
+            if (row.optString(1, "") != "Tb_user_city") continue
+            val data = row.optJSONArray(2) ?: continue
+            val value = data.opt(1)
+            if (value is Number) {
+                val wid = value.toInt()
+                // A main city wid is row*10000+col, so it must land inside the map grid.
+                if (wid / 10_000 in 1..9999 && wid % 10_000 in 1..9999) return wid
+            }
+        }
+        return null
+    }
+
+    /**
+     * One `4155` answer: `[wid, ownerUserId, name, durability, durabilityMax, type, ownerName, [], [rows…]]`.
+     *
+     * Rows are **per hero**, not per army (field names from the reference client's `enemy_garrison.go`):
+     * `[0]` army id, `[3]` player, `[4]` hero id, `[5]` level, `[13]` 红度, `[15]` skills, `[16]` 兵种.
+     * Rows sharing an army id are one team.
+     */
+    internal fun parseFort(packet: LocalStzbPacket): com.local.stzb.sync.WorldFort? {
+        val arr = jsonArray(packet.decodedText) ?: return null
+        if (arr.length() < 8) return null
+        val wid = arr.optInt(0, 0)
+        if (wid / 10_000 !in 1..9999 || wid % 10_000 !in 1..9999) return null
+        val rows = arr.optJSONArray(8)
+        val byArmy = LinkedHashMap<Long, Triple<String, Int, MutableList<com.local.stzb.sync.GarrisonHero>>>()
+        for (index in 0 until (rows?.length() ?: 0)) {
+            val row = rows?.optJSONArray(index) ?: continue
+            val armyId = row.optLong(0, 0L)
+            if (armyId <= 0L) continue
+            val heroId = row.optLong(4, 0L)
+            if (heroId <= 0L) continue
+            val entry = byArmy.getOrPut(armyId) {
+                Triple(row.optString(3, "").trim(), row.optInt(8, 0), mutableListOf())
+            }
+            entry.third += com.local.stzb.sync.GarrisonHero(
+                id = heroId,
+                level = row.optInt(5, 0),
+                red = row.optInt(13, 0),
+                troop = row.optInt(16, 0).takeIf { it in 1..3 } ?: 0,
+                skills = parseSkillIds(row.optString(15, "")),
+            )
+        }
+        return com.local.stzb.sync.WorldFort(
+            wid = wid,
+            name = arr.optString(2, "").trim(),
+            ownerUserId = arr.optLong(1, 0L),
+            ownerName = arr.optString(6, "").trim(),
+            durability = arr.optInt(3, 0),
+            durabilityMax = arr.optInt(4, 0),
+            garrison = byArmy.map { (armyId, value) ->
+                com.local.stzb.sync.GarrisonTeam(armyId, value.first, value.second, value.third.take(3))
+            },
+            updatedAt = System.currentTimeMillis() / 1000,
+        )
+    }
+
+    /** `"200015,1;200886,1;0,0;"` -> `[200015, 200886]` (the second number of each pair is its level). */
+    internal fun parseSkillIds(text: String): List<Long> = text.split(';')
+        .mapNotNull { group -> group.split(',').firstOrNull()?.trim()?.toLongOrNull() }
+        .filter { it > 0L }
 
     private fun parseZonePlayers(packet: LocalStzbPacket): List<LocalRecord> {
         val root = jsonArray(packet.decodedText) ?: return emptyList()

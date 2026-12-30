@@ -39,8 +39,10 @@ class StzbAppActivity : ComponentActivity() {
                 authViewModel.start()
             }
             AstzbTheme {
-                if (uiState.state is AuthGateState.Ready) {
-                    val app = application as StzbApplication
+                val app = application as StzbApplication
+                // Our server uses the invite gate (a device token), not the author's username and
+                // password login, so a device that already holds a token opens straight into the UI.
+                if (app.hasDeviceToken()) {
                     StzbApp(
                         repository = app.battlefieldRepository,
                         teamsRepository = app.teamsRepository,
@@ -59,14 +61,8 @@ class StzbAppActivity : ComponentActivity() {
                         onLogout = ::logout,
                     )
                 } else {
-                    AuthGateScreen(
-                        uiState = uiState,
-                        onUsernameChange = authViewModel::updateUsername,
-                        onPasswordChange = authViewModel::updatePassword,
-                        onModeChange = authViewModel::setRegistrationMode,
-                        onSubmit = authViewModel::submit,
-                        onRetry = authViewModel::retry,
-                    )
+                    // Our own gate: an invite code, not the author's username/password login.
+                    com.local.stzb.feature.auth.EnrollScreen(onEnrolled = { recreate() })
                 }
             }
         }

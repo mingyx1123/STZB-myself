@@ -32,6 +32,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -65,10 +66,18 @@ fun BattlefieldHeader(
     onIntent: (BattlefieldIntent) -> Unit,
     overlayRunning: Boolean = false,
     onToggleOverlay: () -> Unit = {},
+    captureRunning: Boolean = false,
+    captureBusyStarting: Boolean? = null,
+    onToggleCapture: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
-    val statusText = if (capture.running) "抓包运行中" else "抓包未启动"
-    val statusColor = if (capture.running) AstzbColors.Success else AstzbColors.Error
+    // One source of truth for "is capture running". The pill used to read `capture.running` (the
+    // battlefield repository's own view) while the button read `captureRunning` (the console's), so
+    // the screen could show "抓包未启动" next to a button offering "停止抓包" - exactly what happened
+    // on 2026-12-10, where that contradiction got capture stopped two seconds after it started.
+    val running = captureRunning || capture.running
+    val statusText = if (running) "抓包运行中" else "抓包未启动"
+    val statusColor = if (running) AstzbColors.Success else AstzbColors.Error
     val actionDescription = if (paused) "继续实时刷新" else "暂停实时刷新"
 
     GlassCard(modifier.fillMaxWidth()) {
@@ -79,29 +88,55 @@ fun BattlefieldHeader(
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("实时战场", style = MaterialTheme.typography.headlineMedium)
+                Text(
+                    "实时战场",
+                    style = MaterialTheme.typography.headlineMedium,
+                    maxLines = 1,
+                    softWrap = false,
+                )
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Icon(
-                        if (capture.running) Icons.Outlined.GppGood else Icons.Outlined.ErrorOutline,
+                        if (running) Icons.Outlined.GppGood else Icons.Outlined.ErrorOutline,
                         contentDescription = null,
                         modifier = Modifier.size(18.dp),
                         tint = statusColor,
                     )
-                    GlassStatusPill(statusText, if (capture.running) GlassStatus.SUCCESS else GlassStatus.ERROR)
+                    GlassStatusPill(statusText, if (running) GlassStatus.SUCCESS else GlassStatus.ERROR)
+                    // The status pill used to be read-only; the tab is the natural place to start or
+                    // stop the tunnel, so it doubles as the control.
+                    TextButton(
+                        onClick = onToggleCapture,
+                        enabled = captureBusyStarting == null,
+                        modifier = Modifier.heightIn(min = 40.dp),
+                    ) {
+                        Text(
+                            when (captureBusyStarting) {
+                                true -> "启动中…"
+                                false -> "停止中…"
+                                null -> if (running) "停止" else "启动"
+                            },
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
                 }
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
-                OutlinedButton(onClick = onToggleOverlay, modifier = Modifier.heightIn(min = 48.dp)) {
-                    Text(if (overlayRunning) "关闭悬浮" else "开启悬浮")
-                }
-                IconButton(
-                    onClick = { onIntent(BattlefieldIntent.TogglePaused) },
-                    modifier = Modifier.size(48.dp),
-                    colors = IconButtonDefaults.iconButtonColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
-                ) {
-                    Icon(
-                        if (paused) Icons.Outlined.PlayArrow else Icons.Outlined.Pause,
-                        contentDescription = actionDescription,
+                // 抓包 and 悬浮窗 are one action now: neither is useful alone (capture without the panel
+                // gives you nothing to read, the panel without capture has nothing to show), and the
+                // separate switch was just one more thing to remember. What is left is a small word
+                // saying the panel is up, which matters when the overlay permission is missing.
+                //
+                // The pause button that used to sit here was removed on 2026-12-10: it paused the
+                // panel's refresh, which no one could tell apart from "the game is quiet".
+                if (overlayRunning) {
+                    Text(
+                        "悬浮中",
+                        color = AstzbColors.Success,
+                        style = MaterialTheme.typography.labelMedium,
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier.padding(horizontal = 6.dp),
                     )
                 }
             }

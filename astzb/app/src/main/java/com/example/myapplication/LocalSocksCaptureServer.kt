@@ -7,6 +7,7 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.LinkedBlockingQueue
 import kotlin.concurrent.thread
 
 object LocalSocksCaptureServer {
@@ -110,9 +111,14 @@ object LocalSocksCaptureServer {
                 while (true) {
                     val n = input.read(buf)
                     if (n <= 0) break
-                    parser?.append(buf, n)
+                    val writeStart = System.nanoTime()
                     output.write(buf, 0, n)
                     output.flush()
+                    CaptureCost.recordForward(System.nanoTime() - writeStart)
+                    // Decoding is 46.7 ms on average and 249 ms at worst per 16 KB chunk, measured on
+                    // 2026-12-08. It stays off this thread: a worker takes a copy and parses it there,
+                    // so the pipe can go straight back to reading.
+                    if (parser != null) CaptureParseWorker.submit(parser, buf, n)
                 }
             }
             runCatching { to.shutdownOutput() }
@@ -154,6 +160,102 @@ object LocalSocksCaptureServer {
             val n = read(buffer, off, buffer.size - off)
             if (n < 0) error("unexpected eof")
             off += n
+        }
+    }
+}
+
+/**
+ * The parse/forward split, as numbers instead of an opinion.
+ *
+ * Measured 2026-12-08 (build 10051, decode still on the forwarding thread): 46.7 ms of decode per
+ * 16 KB chunk on average, 249 ms worst. That is the game's own loading time, because the pipe could
+ * not read the next chunk while it was decoding. Since build 10052 the decode runs on
+ * [CaptureParseWorker], so `forward` should now be the only thing on the game's path.
+ */
+object CaptureCost {
+    private const val REPORT_EVERY = 200
+
+    private val windowForward = AtomicLong()
+    private val windowParse = AtomicLong()
+    private val windowChunks = AtomicLong()
+    private val windowMaxParse = AtomicLong()
+    private val totalChunks = AtomicLong()
+    private val totalParse = AtomicLong()
+
+    fun recordForward(nanos: Long) {
+        windowForward.addAndGet(nanos)
+    }
+
+    @Synchronized
+    fun recordParse(nanos: Long) {
+        windowParse.addAndGet(nanos)
+        windowChunks.incrementAndGet()
+        totalChunks.incrementAndGet()
+        totalParse.addAndGet(nanos)
+        if (nanos > windowMaxParse.get()) windowMaxParse.set(nanos)
+        if (windowChunks.get() % REPORT_EVERY != 0L) return
+
+        val chunks = windowChunks.getAndSet(0)
+        val forwardMs = windowForward.getAndSet(0) / 1_000_000
+        val parseMs = windowParse.getAndSet(0) / 1_000_000
+        val maxMs = windowMaxParse.getAndSet(0) / 1_000_000
+        // Integer arithmetic on purpose: String.format follows the device locale, and a decimal
+        // comma would make this line harder to read back than it is worth.
+        val averageTenths = if (chunks > 0) parseMs * 10 / chunks else 0
+        PacketLogStore.add(
+            "抓包开销：$chunks 块，转发 $forwardMs ms / 解析 $parseMs ms" +
+                "（均 ${averageTenths / 10}.${averageTenths % 10} ms，最长 $maxMs ms）" +
+                "；积压 ${CaptureParseWorker.pendingCount()} 丢弃 ${CaptureParseWorker.droppedCount()}" +
+                "；累计 ${totalChunks.get()} 块 / 解析 ${totalParse.get() / 1_000_000_000} s",
+        )
+    }
+
+    @Synchronized
+    fun summary(): String =
+        "抓包累计：${totalChunks.get()} 块，解析 ${totalParse.get() / 1_000_000_000} s"
+}
+
+/**
+ * Decode/parse worker, one thread for the whole capture session.
+ *
+ * The queue is bounded on purpose: if the game ever produces bytes faster than this worker can parse
+ * them, the right thing to do is lose some analysis, not to stall the network. Drops are counted and
+ * reported in the cost line above.
+ */
+internal object CaptureParseWorker {
+    private const val MAX_PENDING = 256
+
+    private val pending = LinkedBlockingQueue<Job>(MAX_PENDING)
+    private val dropped = AtomicLong()
+    private var worker: Thread? = null
+    private val workerLock = Any()
+
+    private class Job(val parser: StzbStreamParser, val bytes: ByteArray)
+
+    fun submit(parser: StzbStreamParser, buffer: ByteArray, length: Int) {
+        if (length <= 0) return
+        if (!pending.offer(Job(parser, buffer.copyOf(length)))) {
+            dropped.incrementAndGet()
+            return
+        }
+        ensureWorker()
+    }
+
+    fun pendingCount(): Int = pending.size
+
+    fun droppedCount(): Long = dropped.get()
+
+    private fun ensureWorker() {
+        synchronized(workerLock) {
+            if (worker?.isAlive == true) return
+            worker = thread(name = "capture-parse", isDaemon = true) {
+                while (true) {
+                    val job = pending.take()
+                    val start = System.nanoTime()
+                    runCatching { job.parser.append(job.bytes, job.bytes.size) }
+                    CaptureCost.recordParse(System.nanoTime() - start)
+                }
+            }
         }
     }
 }

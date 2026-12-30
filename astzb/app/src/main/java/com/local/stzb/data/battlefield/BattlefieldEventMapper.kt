@@ -34,6 +34,16 @@ object BattlefieldEventMapper {
                 if (move.battleShow.isNotBlank()) add(move.battleShow)
             }.joinToString(" · "),
             details = buildList {
+                if (move.speedCellsPerHour > 0) {
+                    add(
+                        "速度：${move.speedCellsPerHour} 格/时" +
+                            when {
+                                move.speedSource == "realMarch" -> "（每格耗时 ${move.unitTimeCost} 秒）"
+                                move.unitTimeCost > 0 -> "（路线推算，每格耗时 ${move.unitTimeCost} 秒）"
+                                else -> "（路线推算）"
+                            },
+                    )
+                }
                 if (lineup.isNotEmpty()) {
                     add("已记录队伍：${lineup.joinToString(" / ") { it.heroName.ifBlank { "武将${it.heroId}" } }}")
                     lineup.forEach { hero ->
@@ -58,6 +68,13 @@ object BattlefieldEventMapper {
                 stateText = armyStateText(move.moveType),
                 destinationText = location(move.toXy, move.toWid),
                 arrivalAt = arriveAt,
+                speedCellsPerHour = move.speedCellsPerHour,
+                unitTimeCost = move.unitTimeCost,
+                stateCode = move.moveType,
+                resideSeconds = move.resideTime,
+                positionXy = move.currentXy,
+                toWid = move.toWid,
+                currentWid = move.currentWid,
             ),
             teamPresentation = lineup.takeIf { it.isNotEmpty() }?.let { heroes ->
                 BattlefieldTeamPresentation(

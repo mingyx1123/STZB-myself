@@ -84,15 +84,13 @@ object LocalBattleSimulator {
     }
 
     fun heroName(heroId: Long): String {
-        val normalizedId = HeroIdNormalizer.normalize(heroId)
-        return heroes[normalizedId]?.name ?: HeroNameResolver.nameOf(normalizedId)
+        return heroes[heroId]?.name ?: HeroNameResolver.nameOf(heroId)
     }
 
     fun heroIconId(heroId: Long): Long {
-        val normalizedId = HeroIdNormalizer.normalize(heroId)
-        val hero = heroes[normalizedId]
+        val hero = heroes[heroId]
         return if (hero == null) {
-            HeroNameResolver.iconIdOf(normalizedId)
+            HeroNameResolver.iconIdOf(heroId)
         } else {
             HeroNameResolver.iconIdForName(hero.name, hero.iconId)
         }
@@ -244,8 +242,7 @@ object LocalBattleSimulator {
         }
 
         private fun createHero(config: LocalSimHeroConfig, camp: String, index: Int): SimBattleHero? {
-            val normalizedId = HeroIdNormalizer.normalize(config.heroId)
-            val res = heroes[normalizedId] ?: return null
+            val res = heroes[config.heroId] ?: return null
             val level = config.level.coerceIn(1, 50)
             val attrs = SimAttrs(
                 attack = res.attack + (level - 1) * res.attackGrow + config.extraAttack + 20.0,

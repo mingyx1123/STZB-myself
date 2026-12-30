@@ -103,6 +103,7 @@ class LocalStzbDatabase(
                 buff_ids TEXT,
                 battle_show TEXT,
                 state_id INTEGER,
+                unit_time_cost INTEGER DEFAULT 0,
                 marker INTEGER,
                 captured_at INTEGER NOT NULL
             )
@@ -781,11 +782,16 @@ class LocalStzbDatabase(
             db.execSQL("ALTER TABLE team_users ADD COLUMN week_wuxun INTEGER DEFAULT 0")
             db.execSQL("ALTER TABLE team_users ADD COLUMN total_wuxun INTEGER DEFAULT 0")
         }
+        if (oldVersion < 22) {
+            // Speed used to be written as the (always zero) packet field; the column now carries
+            // cells per hour, and the game's per-cell cost is kept next to it for cross-checking.
+            db.execSQL("ALTER TABLE battle_monitor_moves ADD COLUMN unit_time_cost INTEGER DEFAULT 0")
+        }
     }
 
     companion object {
         const val DEFAULT_DATABASE_NAME = "astzb_local.db"
-        private const val DB_VERSION = 21
+        private const val DB_VERSION = 22
     }
 }
 
@@ -922,7 +928,8 @@ object LocalStzbRepository {
                         put("current_xy", move.currentXy)
                         put("start_time", move.startTime)
                         put("arrive_time", move.arriveTime)
-                        put("speed", move.speed)
+                        put("speed", move.speedCellsPerHour)
+                        put("unit_time_cost", move.unitTimeCost)
                         put("target_type", move.targetType)
                         put("reside_wid", move.resideWid)
                         put("stay_wid", move.stayWid)
@@ -1820,7 +1827,7 @@ object LocalStzbRepository {
                 SELECT team_id,move_type,subject_id,owner_uid,owner_name,owner_union,
                        from_wid,to_wid,current_wid,from_xy,to_xy,current_xy,
                        start_time,arrive_time,speed,target_type,reside_wid,stay_wid,
-                       army_hero_type,morale,buff_ids,battle_show,state_id
+                       army_hero_type,morale,buff_ids,battle_show,state_id,unit_time_cost
                 FROM battle_monitor_moves
                 ORDER BY captured_at DESC, arrive_time DESC, team_id DESC
                 """.trimIndent(),
@@ -1848,6 +1855,9 @@ object LocalStzbRepository {
                             startTime = c.long("start_time"),
                             arriveTime = c.long("arrive_time"),
                             speed = c.int("speed"),
+                            unitTimeCost = c.int("unit_time_cost"),
+                            speedCellsPerHour = c.int("speed"),
+                            speedSource = if (c.int("unit_time_cost") > 0) "realMarch" else "route",
                             targetType = c.int("target_type"),
                             resideWid = c.int("reside_wid"),
                             stayWid = c.int("stay_wid"),
@@ -1861,6 +1871,121 @@ object LocalStzbRepository {
                 }
             }
         }
+    }
+
+    /**
+     * (captured_at, msg_id) pairs, newest first.
+     *
+     * Diagnostics need the order of events, not just their totals: "which message arrived the second
+     * I tapped a tile" is only answerable with timestamps.
+     */
+    /** Newest raw payload for one world-scene slot (14 = worldChunks, where tiles live). */
+    fun loadLatestSlotPayload(slotIndex: Int): String? = loadRecentSlotPayloads(slotIndex, 1).firstOrNull()
+
+    /**
+     * Several recent payloads for a slot, newest first.
+     *
+     * A 5026 baseline is split across frames, so a single tile can live in any of them; callers that
+     * look for one specific tile have to scan a window of frames.
+     */
+    fun loadRecentSlotPayloads(slotIndex: Int, limit: Int = 40): List<String> {
+        return db().rawQuery(
+            """
+            SELECT raw_json
+            FROM world_scene_slots
+            WHERE slot_index=? AND raw_json IS NOT NULL AND raw_json <> '' AND raw_json <> 'null'
+            ORDER BY state_version DESC
+            LIMIT ?
+            """.trimIndent(),
+            arrayOf(slotIndex.toString(), limit.toString()),
+        ).useCursor { c ->
+            buildList {
+                while (c.moveToNext()) add(c.string("raw_json"))
+            }
+        }
+    }
+
+    /**
+     * The densest payloads for a slot, newest first.
+     *
+     * A 5026 baseline is a few very large frames, while every 5028 delta contributes a tiny frame with
+     * one or two tiles. Searching only by recency therefore looks at almost-empty deltas and never
+     * finds an arbitrary tile; the largest frames are where the map actually lives.
+     */
+    fun loadLargestSlotPayloads(slotIndex: Int, limit: Int = 20): List<String> {
+        return db().rawQuery(
+            """
+            SELECT raw_json
+            FROM world_scene_slots
+            WHERE slot_index=? AND raw_json IS NOT NULL AND raw_json <> '' AND raw_json <> 'null'
+            ORDER BY LENGTH(raw_json) DESC, state_version DESC
+            LIMIT ?
+            """.trimIndent(),
+            arrayOf(slotIndex.toString(), limit.toString()),
+        ).useCursor { c ->
+            buildList {
+                while (c.moveToNext()) add(c.string("raw_json"))
+            }
+        }
+    }
+
+    fun loadPacketTimeline(limit: Int = 300): List<Pair<Long, String>> {
+        return db().rawQuery(
+            """
+            SELECT captured_at,msg_id
+            FROM stzb_packets
+            ORDER BY captured_at DESC
+            LIMIT ?
+            """.trimIndent(),
+            arrayOf(limit.toString()),
+        ).useCursor { c ->
+            buildList {
+                while (c.moveToNext()) {
+                    add(c.long("captured_at") to c.string("msg_id"))
+                }
+            }
+        }
+    }
+
+    /**
+     * Packets still waiting to be uploaded: only the battle bodies (msg 10 / 92).
+     *
+     * The server re-parses these, so the phone stays a pure capture device and the fact layer can be
+     * recomputed whenever the parser changes.
+     */
+    fun loadUploadablePackets(limit: Int = 60): List<UploadPacket> {
+        return db().rawQuery(
+            """
+            SELECT id,msg_id,decoded_text
+            FROM stzb_packets
+            WHERE msg_id IN ('10','92')
+              AND decoded_text IS NOT NULL AND LENGTH(decoded_text) > 10
+            ORDER BY id
+            LIMIT ?
+            """.trimIndent(),
+            arrayOf(limit.toString()),
+        ).useCursor { c ->
+            buildList {
+                while (c.moveToNext()) {
+                    add(UploadPacket(c.long("id"), c.string("msg_id"), c.string("decoded_text")))
+                }
+            }
+        }
+    }
+
+    fun countUploadablePackets(): Int {
+        return db().rawQuery(
+            "SELECT COUNT(1) AS c FROM stzb_packets WHERE msg_id IN ('10','92') " +
+                "AND decoded_text IS NOT NULL AND LENGTH(decoded_text) > 10",
+            emptyArray(),
+        ).useCursor { c -> if (c.moveToFirst()) c.int("c") else 0 }
+    }
+
+    /** Called only after the server accepted the batch: no local bookkeeping table needed. */
+    fun deletePackets(ids: List<Long>) {
+        if (ids.isEmpty()) return
+        val placeholders = ids.joinToString(",") { "?" }
+        db().delete("stzb_packets", "id IN ($placeholders)", ids.map { it.toString() }.toTypedArray())
     }
 
     fun loadRecentPackets(limit: Int = 80): List<LocalStzbPacket> {
@@ -2188,6 +2313,11 @@ object LocalStzbRepository {
 
     @Synchronized
     fun savePlayerSelf(self: LocalPlayerSelf) {
+        // Every msg 21 carries the character currently logged in on this device. Recording the name (and
+        // nothing else) is what lets the admin tell whose phone this is; the counting happens server-side.
+        self.name.trim().takeIf { it.isNotEmpty() }?.let { name ->
+            com.local.stzb.sync.AccountSightings.record(name)
+        }
         db().insertWithOnConflict(
             "player_self",
             null,
@@ -2422,6 +2552,15 @@ object LocalStzbRepository {
             }
         }
     }
+
+    /**
+     * One-shot cleanup for builds up to 2.4.1: msg 21 was written here as if it were the logged-in
+     * character, so the row holds the last clicked landmark ("广平要塞") instead. Scoped to msg 21 so
+     * a real self row from a future source is never touched.
+     */
+    fun clearLegacyPlayerSelf(): Boolean = runCatching {
+        db().delete("player_self", "source_msg_id=?", arrayOf("21")) > 0
+    }.getOrDefault(false)
 
     fun loadPlayerSelf(): LocalPlayerSelf? {
         return db().rawQuery(
@@ -3451,11 +3590,19 @@ object LocalStzbRepository {
         ownerName: String = "",
         relatedWids: List<Int> = emptyList(),
         armyHeroType: String = "",
+        /**
+         * When false, only battles whose atk/def team id is this army are used.
+         *
+         * The owner-name clause is convenient for "what does this player usually field", but it
+         * matches every battle of that player, so three armies of one player all inherited the same
+         * newest lineup. Callers that show a specific army must pass false.
+         */
+        matchOwner: Boolean = true,
     ): Local13A2TeamInsight {
         if (teamId <= 0) return Local13A2TeamInsight.empty()
         val candidateTeamIds = buildTeamIdCandidates(teamId, relatedWids)
         val idPlaceholders = candidateTeamIds.joinToString(",") { "?" }
-        val name = ownerName.trim()
+        val name = if (matchOwner) ownerName.trim() else ""
         val matchSql = "atk_team_id IN ($idPlaceholders) OR def_team_id IN ($idPlaceholders)"
         val ownerMatchSql = if (name.isNotBlank()) " OR atk_name=? OR def_name=?" else ""
         val args = buildList {
@@ -4568,6 +4715,21 @@ data class LocalHeroUnlock(
     val heroName: String,
     val unlockTime: Long,
     val sourceMsgId: String,
+)
+
+/**
+ * One clicked-cell detail (msg 21): `[地块/建筑名, 归属玩家, 归属同盟, "", 耐久, 耐久上限, …]`.
+ *
+ * [ownerName] and [unionName] are the account behind the tile — that is what a device report may
+ * carry. [tileName] is a landmark ("广平要塞", "东武要塞4") and must never be reported as a player.
+ */
+data class LocalTileDetail(
+    val tileName: String,
+    val ownerName: String,
+    val unionName: String,
+    val durability: Int,
+    val durabilityMax: Int,
+    val raw: String,
 )
 
 data class LocalPlayerSelf(

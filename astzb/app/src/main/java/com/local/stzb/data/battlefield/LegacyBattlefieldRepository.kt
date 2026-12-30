@@ -214,18 +214,32 @@ class AndroidLegacyBattlefieldSource(
             moves = moves,
             battles = battles,
             sieges = sieges,
-            teamInsights = moves.distinctBy { it.teamId }.associate { move ->
-                move.teamId to LocalStzbRepository.load13A2TeamInsight(
-                    teamId = move.teamId,
-                    ownerName = move.ownerName,
-                    relatedWids = listOf(move.fromWid, move.currentWid, move.toWid),
-                    armyHeroType = move.armyHeroType,
-                )
-            },
+            // History lookups hit SQLite per army. A big world reports 300+ armies, and doing that on
+            // a 2 s refresh starved the overlay of updates entirely, so only the armies worth showing
+            // get a lookup; the rest rely on the in-memory player snapshot for their lineup.
+            teamInsights = moves
+                .distinctBy { it.teamId }
+                .sortedByDescending { maxOf(it.arriveTime, it.startTime) }
+                .take(INSIGHT_LIMIT)
+                .associate { move ->
+                    move.teamId to runCatching {
+                        LocalStzbRepository.load13A2TeamInsight(
+                            teamId = move.teamId,
+                            ownerName = move.ownerName,
+                            relatedWids = listOf(move.fromWid, move.currentWid, move.toWid),
+                            armyHeroType = move.armyHeroType,
+                            // Team-level only: an owner-name match hands every army of that player the
+                            // same newest lineup, which is how three marches ended up showing one team.
+                            matchOwner = false,
+                        )
+                    }.getOrDefault(Local13A2TeamInsight.empty())
+                },
         )
     }
 
     private companion object {
+        /** How many armies get a battle-history lookup per refresh; the rest use the snapshot. */
+        const val INSIGHT_LIMIT = 40
         const val HISTORY_LIMIT = 20
         const val BATTLE_LIMIT = 80
         const val SIEGE_LIMIT = 80

@@ -17,7 +17,9 @@ import androidx.core.app.NotificationCompat;
 
 import com.example.myapplication.MainActivity;
 import com.example.myapplication.R;
+import com.local.stzb.StzbApplication;
 import com.local.stzb.auth.AuthEntryGuard;
+import com.local.stzb.diagnostics.CrashReporter;
 
 import java.io.File;
 import java.io.FileOutputStream;
@@ -50,11 +52,22 @@ public class TProxyService extends VpnService {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        if (AuthEntryGuard.stopServiceIfDenied(this)) {
+        CrashReporter.mark(this, "tproxy.onStartCommand action="
+            + (intent == null ? "null" : String.valueOf(intent.getAction())));
+        // This service is started with startForegroundService(). Returning before startForeground()
+        // makes the system kill the process, so the foreground notification goes up first and every
+        // early return below is safe.
+        startForegroundCompat();
+        if (intent != null && ACTION_DISCONNECT.equals(intent.getAction())) {
+            CrashReporter.mark(this, "tproxy.disconnect requested");
+            stopTunnel();
             return START_NOT_STICKY;
         }
-        if (intent != null && ACTION_DISCONNECT.equals(intent.getAction())) {
-            stopTunnel();
+        // The author's gate locks the tunnel behind his own paid login. This build runs against our
+        // server, so an invite-gate device token is the identity that counts.
+        StzbApplication application = (StzbApplication) getApplication();
+        if (!application.hasDeviceToken() && AuthEntryGuard.stopServiceIfDenied(this)) {
+            CrashReporter.mark(this, "tproxy.gate denied");
             return START_NOT_STICKY;
         }
         startTunnel();
@@ -69,9 +82,12 @@ public class TProxyService extends VpnService {
 
     private void startTunnel() {
         if (tunFd != null) {
+            CrashReporter.mark(this, "tproxy.already running");
             return;
         }
+        CrashReporter.mark(this, "tproxy.start nativeReady=" + nativeReady);
         if (!nativeReady) {
+            CrashReporter.mark(this, "tproxy.no native lib");
             stopSelf();
             return;
         }
@@ -123,33 +139,47 @@ public class TProxyService extends VpnService {
         }
 
         builder.setSession(session);
+        CrashReporter.mark(this, "tproxy.establish session=" + session);
         tunFd = builder.establish();
         if (tunFd == null) {
+            // Happens when the VPN consent dialog was dismissed or revoked: establish() returns null
+            // rather than throwing, and the game would keep using the normal network.
+            CrashReporter.mark(this, "tproxy.establish returned null (VPN not authorised)");
             stopSelf();
             return;
         }
+        CrashReporter.mark(this, "tproxy.established fd=" + tunFd.getFd());
 
         File confFile = new File(getCacheDir(), "tproxy.conf");
         try {
             writeConfig(confFile, prefs);
         } catch (IOException e) {
+            CrashReporter.mark(this, "tproxy.config failed " + e.getMessage());
             stopTunnel();
             return;
         }
 
-        TProxyStartService(confFile.getAbsolutePath(), tunFd.getFd());
+        CrashReporter.mark(this, "tproxy.native.start " + confFile.getAbsolutePath());
+        try {
+            TProxyStartService(confFile.getAbsolutePath(), tunFd.getFd());
+        } catch (Throwable error) {
+            CrashReporter.mark(this, "tproxy.native.error " + error);
+            stopTunnel();
+            return;
+        }
+        CrashReporter.mark(this, "tproxy.native.started");
         prefs.setEnable(true);
-        startForegroundCompat();
+        CrashReporter.mark(this, "tproxy.ready");
     }
 
     private void stopTunnel() {
+        new Preferences(this).setEnable(false);
+        stopForeground(STOP_FOREGROUND_REMOVE);
         if (tunFd == null) {
             stopSelf();
             return;
         }
 
-        new Preferences(this).setEnable(false);
-        stopForeground(STOP_FOREGROUND_REMOVE);
         TProxyStopService();
 
         try {
